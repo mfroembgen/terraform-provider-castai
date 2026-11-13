@@ -56,6 +56,7 @@ const (
 	FieldLimitStrategyOnlyIfOriginalLower                 = "only_if_original_lower"
 	FieldConfidence                                       = "confidence"
 	FieldExcludedContainers                               = "excluded_containers"
+	FieldHpaSettings                                      = "hpa_settings"
 	FieldHpaConverters                                    = "hpa_converters"
 	FieldHpaConverterType                                 = "type"
 	FieldHpaConverterTypeAverageValueFromOriginalRequests = "AVERAGE_VALUE_FROM_ORIGINAL_REQUESTS"
@@ -239,6 +240,7 @@ It can be either:
 					},
 				},
 			},
+			FieldHpaSettings: hpaSettingsSchema(),
 			"startup": {
 				Type:     schema.TypeList,
 				Optional: true,
@@ -855,6 +857,12 @@ func resourceWorkloadScalingPolicyCreate(ctx context.Context, d *schema.Resource
 
 	req.RecommendationPolicies.HpaConverters = toHpaConverters(d.Get(FieldHpaConverters).([]any))
 
+	hpaSettings, err := toHpaSettings(toSection(d, FieldHpaSettings))
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	req.HpaSettings = hpaSettings
+
 	ar, err := toAssignmentRules(toSection(d, FieldAssignmentRules))
 	if err != nil {
 		return diag.FromErr(err)
@@ -879,11 +887,13 @@ func resourceWorkloadScalingPolicyCreate(ctx context.Context, d *schema.Resource
 				return err
 			}
 
-			if policy.IsDefault {
-				d.SetId(policy.Id)
-				return checkIfRetryable(updateScalingPolicy(ctx, d, meta))
+			if !policy.IsDefault {
+				return backoff.Permanent(fmt.Errorf("scaling policy with name %q already exists", req.Name))
 			}
-			return backoff.Permanent(fmt.Errorf("scaling policy with name %q already exists", req.Name))
+			if policy.Id == "" {
+				return backoff.Permanent(fmt.Errorf("default scaling policy %q has an empty ID", req.Name))
+			}
+			return checkIfRetryable(updateScalingPolicy(ctx, d, meta, policy.Id))
 		default:
 			return checkIfRetryable(create, createErr)
 		}
@@ -895,7 +905,7 @@ func resourceWorkloadScalingPolicyCreate(ctx context.Context, d *schema.Resource
 			lastErr = err
 		}
 	}); err != nil {
-		if isInterrupt(err) {
+		if isInterrupt(err) && lastErr != nil {
 			return diag.FromErr(lastErr)
 		}
 		return diag.FromErr(err)
@@ -989,6 +999,13 @@ func flattenWorkloadScalingPolicy(d *schema.ResourceData, sp *sdk.Workloadoptimi
 	if err := d.Set(FieldHpaConverters, toHpaConvertersMap(sp.RecommendationPolicies.HpaConverters)); err != nil {
 		return fmt.Errorf("setting hpa converters: %w", err)
 	}
+	hpaSettings, err := toHpaSettingsMap(sp.HpaSettings)
+	if err != nil {
+		return err
+	}
+	if err := d.Set(FieldHpaSettings, hpaSettings); err != nil {
+		return fmt.Errorf("setting hpa settings: %w", err)
+	}
 	if err := d.Set(FieldConfidence, toConfidenceMap(sp.RecommendationPolicies.Confidence)); err != nil {
 		return fmt.Errorf("setting confidence: %w", err)
 	}
@@ -1028,14 +1045,6 @@ func getResourceFrom(d *schema.ResourceData, resource string) map[string]any {
 }
 
 func resourceWorkloadScalingPolicyUpdate(ctx context.Context, d *schema.ResourceData, meta any) diag.Diagnostics {
-	resp, err := updateScalingPolicy(ctx, d, meta)
-	if err = sdk.CheckOKResponse(resp, err); err != nil {
-		return diag.FromErr(err)
-	}
-	return nil
-}
-
-func updateScalingPolicy(ctx context.Context, d *schema.ResourceData, meta any) (sdk.Response, error) {
 	if !d.HasChanges(
 		"name",
 		FieldApplyType,
@@ -1054,9 +1063,19 @@ func updateScalingPolicy(ctx context.Context, d *schema.ResourceData, meta any) 
 		FieldAnomalyDetection,
 		FieldExcludedContainers,
 		FieldHpaConverters,
+		FieldHpaSettings,
 	) {
 		tflog.Info(ctx, "scaling policy up to date")
-		return nil, nil
+		return nil
+	}
+
+	resp, err := updateScalingPolicy(ctx, d, meta, d.Id())
+	return diag.FromErr(sdk.CheckOKResponse(resp, err))
+}
+
+func updateScalingPolicy(ctx context.Context, d *schema.ResourceData, meta any, policyID string) (sdk.Response, error) {
+	if policyID == "" {
+		return nil, errors.New("cannot update scaling policy with an empty ID")
 	}
 
 	client := meta.(*ProviderConfig).api
@@ -1073,11 +1092,28 @@ func updateScalingPolicy(ctx context.Context, d *schema.ResourceData, meta any) 
 	if err != nil {
 		return nil, err
 	}
+	hpaSettings, err := toHpaSettings(toSection(d, FieldHpaSettings))
+	if err != nil {
+		return nil, err
+	}
+	if hpaSettings != nil && hpaSettings.NativeHpaSpec.Behavior != nil {
+		live, err := client.WorkloadOptimizationAPIGetWorkloadScalingPolicyWithResponse(ctx, clusterID, policyID)
+		if err != nil || live.StatusCode() != http.StatusOK {
+			return live, err
+		}
+		policy := live.JSON200
+		if policy == nil || policy.Id != policyID {
+			err := fmt.Errorf("reading scaling policy %q: response does not contain the requested policy", policyID)
+			return nil, backoff.Permanent(err)
+		}
+		preserveHpaTolerances(hpaSettings.NativeHpaSpec.Behavior, policy.HpaSettings)
+	}
 
 	req := sdk.WorkloadOptimizationAPIUpdateWorkloadScalingPolicyJSONRequestBody{
 		Name:            d.Get("name").(string),
 		ApplyType:       sdk.WorkloadoptimizationV1ApplyType(d.Get(FieldApplyType).(string)),
 		AssignmentRules: ar,
+		HpaSettings:     hpaSettings,
 		RecommendationPolicies: sdk.WorkloadoptimizationV1RecommendationPolicies{
 			ManagementOption:   sdk.WorkloadoptimizationV1ManagementOption(d.Get("management_option").(string)),
 			Cpu:                cpu,
@@ -1096,13 +1132,11 @@ func updateScalingPolicy(ctx context.Context, d *schema.ResourceData, meta any) 
 		},
 	}
 
-	resp, err := client.WorkloadOptimizationAPIUpdateWorkloadScalingPolicyWithResponse(ctx, clusterID, d.Id(), req)
-	if err != nil {
+	resp, err := client.WorkloadOptimizationAPIUpdateWorkloadScalingPolicyWithResponse(ctx, clusterID, policyID, req)
+	if err != nil || resp.StatusCode() != http.StatusOK {
 		return resp, err
 	}
-	if resp.StatusCode() != http.StatusOK {
-		return resp, err
-	}
+	d.SetId(policyID)
 	return fetchScalingPolicy(ctx, d, meta)
 }
 
@@ -1165,7 +1199,13 @@ func resourceWorkloadScalingPolicyDiff(_ context.Context, d *schema.ResourceDiff
 			return err
 		}
 	}
-	return nil
+	const nativePath = FieldHpaSettings + ".0." + fieldNativeHpaSpec + ".0."
+	minReplicas, minKnown := d.GetOkExists(nativePath + fieldMinReplicas)
+	maxReplicas, maxKnown := d.GetOkExists(nativePath + fieldMaxReplicas)
+	if !minKnown || !maxKnown {
+		return nil
+	}
+	return validateHpaReplicaBounds(minReplicas.(int), maxReplicas.(int))
 }
 
 // rawConfigHasField walks a path of nested attributes in a Terraform raw config.

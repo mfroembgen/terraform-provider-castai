@@ -21,9 +21,9 @@ const (
 func dataSourceWorkloadScalingPolicy() *schema.Resource {
 	return &schema.Resource{
 		ReadContext: dataSourceWorkloadScalingPolicyRead,
-		Description: "Fetches a single workload scaling policy by id or name, including system (read-only) " +
-			"policies. Returns the full policy definition, which can be used as a template for defining " +
-			"custom policies without keeping policy definitions as static code.",
+		Description: "Fetches a workload scaling policy by ID or name, including read-only policies.\n\n" +
+			"Use its settings as a template. The new policy does not inherit custom HPA tolerance.\n\n" +
+			"Reads fail for HPA metrics other than RESOURCE metrics with UTILIZATION targets.",
 		Schema: workloadScalingPolicyDataSourceSchema(),
 	}
 }
