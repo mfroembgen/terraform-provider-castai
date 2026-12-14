@@ -1779,6 +1779,12 @@ func Test_suppressInfiniteMemoryScalingRemovalDiff(t *testing.T) {
 			newValue: "0",
 			exp:      false,
 		},
+		"should not suppress explicitly enabling a disabled detector": {
+			d:        configured,
+			oldValue: "false",
+			newValue: "true",
+			exp:      false,
+		},
 		"should not suppress a configured value change": {
 			d:        configured,
 			oldValue: "true",
@@ -1819,6 +1825,31 @@ func Test_infiniteMemoryScalingBlockRemovalProducesNoDiff(t *testing.T) {
 		r.NotContains(k, FieldAnomalyDetectionInfiniteMemoryScaling,
 			"nested infinite_memory_scaling diff was not suppressed: %s", k)
 	}
+}
+
+func TestOmittedInfiniteMemoryScalingKeepsDisabledDetector(t *testing.T) {
+	sch := resourceWorkloadScalingPolicy().Schema
+	block := FieldAnomalyDetection + ".0." + FieldAnomalyDetectionInfiniteMemoryScaling
+	state := &sdkterraform.InstanceState{
+		ID: "policy-id",
+		Attributes: map[string]string{
+			FieldAnomalyDetection + ".#": "1",
+			block + ".#":                 "1",
+			block + ".0." + FieldInfiniteMemoryScalingEnabled: "false",
+		},
+	}
+	config := sdkterraform.NewResourceConfigRaw(map[string]any{
+		FieldAnomalyDetection: []any{map[string]any{}},
+	})
+	diff, err := schema.InternalMap(sch).Diff(t.Context(), state, config, nil, nil, false)
+	require.NoError(t, err)
+	data, err := schema.InternalMap(sch).Data(state, diff)
+	require.NoError(t, err)
+	require.False(t, data.HasChange(FieldAnomalyDetection))
+	settings := toAnomalyDetection(toSection(data, FieldAnomalyDetection))
+	require.NotNil(t, settings)
+	require.NotNil(t, settings.InfiniteMemoryScaling)
+	require.False(t, settings.InfiniteMemoryScaling.Enabled)
 }
 
 func infiniteMemoryScalingConfigSchema() map[string]*schema.Schema {
